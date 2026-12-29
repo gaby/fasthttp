@@ -3464,6 +3464,15 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			connectionClose = true
 		}
 
+		if !isHTTP11 {
+			// HTTP/1.0 clients can't read chunked encoding, so let
+			// Response.Write keep Content-Length framing for them.
+			ctx.Response.Header.noHTTP11 = true
+		}
+		if ctx.Response.bodyStream != nil && ctx.Response.endsWithConnection() {
+			connectionClose = true
+		}
+
 		if connectionClose {
 			ctx.Response.Header.SetConnectionClose()
 		} else if !isHTTP11 {
@@ -3471,11 +3480,6 @@ func (s *Server) serveConnCounted(c net.Conn, countConcurrency bool) error {
 			// There is no need in setting this header for http/1.1, since in http/1.1
 			// connections are keep-alive by default.
 			ctx.Response.Header.setNonSpecial(strConnection, strKeepAlive)
-		}
-		if !isHTTP11 {
-			// HTTP/1.0 clients can't read chunked encoding, so let
-			// Response.Write keep Content-Length framing for them.
-			ctx.Response.Header.noHTTP11 = true
 		}
 
 		if serverNameLine != nil && !ctx.Response.Header.hasServer() {

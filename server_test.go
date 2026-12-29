@@ -3704,6 +3704,79 @@ func TestServerHTTP10ConnectionKeepAlive(t *testing.T) {
 	}
 }
 
+// HTTP/1.0 has no chunked coding, so only the end of the connection can end a stream
+// of unknown length (RFC 9112 sections 6.1 and 6.3). Every request is sent twice: the
+// second one is answered only if the connection stays open.
+func TestServerHTTP10StreamEndsWithConnection(t *testing.T) {
+	t.Parallel()
+
+	stream := func(ctx *RequestCtx) {
+		sent, rest := &ctx.Conn().(*readWriter).w, strings.NewReader("ta") //nolint:forcetypeassert
+		ctx.SetBodyStream(io.MultiReader(strings.NewReader("da"), bodyReadFunc(func(p []byte) (int, error) {
+			if rest.Len() > 0 && !strings.HasSuffix(sent.String(), "da") {
+				t.Errorf("the first read of the stream was not sent at once, got %q", sent)
+			}
+			return rest.Read(p)
+		})), -1)
+	}
+	proxied := func(ctx *RequestCtx) {
+		ctx.Response.StreamBody = true
+		upstream := strings.NewReader("HTTP/1.0 200 OK\r\nContent-Type: a/b\r\n\r\ndata")
+		if err := ctx.Response.Read(bufio.NewReader(upstream)); err != nil {
+			t.Errorf("unexpected error: %v", err)
+		}
+	}
+	contentType := "Content-Type: " + string(defaultContentType) + "\r\n"
+
+	for _, tc := range []struct {
+		handler RequestHandler
+		name    string
+		request string
+		want    string
+	}{
+		{
+			name: "GET", handler: stream,
+			request: "GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
+			want:    "HTTP/1.1 200 OK\r\n" + contentType + "Connection: close\r\n\r\ndata",
+		},
+		{
+			name: "HEAD", handler: stream,
+			request: "HEAD / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
+			want:    strings.Repeat("HTTP/1.1 200 OK\r\n"+contentType+"Connection: keep-alive\r\n\r\n", 2),
+		},
+		{
+			name: "response of an HTTP/1.0 upstream", handler: proxied,
+			request: "GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+			want:    "HTTP/1.0 200 OK\r\nContent-Type: a/b\r\nConnection: close\r\n\r\ndata",
+		},
+		{
+			name: "response of an HTTP/1.0 upstream sent as HTTP/1.1",
+			handler: func(ctx *RequestCtx) {
+				proxied(ctx)
+				ctx.Response.Header.SetProtocol(nil)
+				ctx.Response.Header.ResetConnectionClose()
+			},
+			request: "GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+			want: strings.Repeat("HTTP/1.1 200 OK\r\nContent-Type: a/b\r\n"+
+				"Transfer-Encoding: chunked\r\n\r\n4\r\ndata\r\n0\r\n\r\n", 2),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			rw := &readWriter{}
+			rw.r.WriteString(tc.request + tc.request)
+			s := &Server{Handler: tc.handler, NoDefaultServerHeader: true, NoDefaultDate: true}
+			if err := s.ServeConn(rw); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := rw.w.String(); got != tc.want {
+				t.Fatalf("unexpected response\n got %q\nwant %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestServerHTTP10ConnectionClose(t *testing.T) {
 	t.Parallel()
 

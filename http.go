@@ -398,6 +398,9 @@ func (req *Request) SetBodyStream(bodyStream io.Reader, bodySize int) {
 // using WriteTo instead of Read for *bytes.Reader, *bytes.Buffer, and streams
 // implementing BodyWriterTo that return true from SupportsBodyWriteTo.
 //
+// HTTP/1.0 has no chunked transfer encoding: the server ends a body with
+// bodySize < 0 by closing the connection there.
+//
 // See BodyWriterTo for controlling whether fasthttp may use WriteTo instead of
 // Read when consuming bodyStream.
 //
@@ -3414,20 +3417,11 @@ func (resp *Response) writeBodyStream(w *bufio.Writer, sendBody bool) (err error
 		}
 	}()
 
-	contentLength := resp.Header.ContentLength()
-	if contentLength < 0 {
-		lrSize := limitedReaderSize(resp.bodyStream)
-		if lrSize >= 0 {
-			contentLength = int(lrSize)
-			if int64(contentLength) != lrSize {
-				contentLength = -1
-			}
-			if contentLength >= 0 {
-				resp.Header.SetContentLength(contentLength)
-			}
-		}
-	}
+	contentLength := resp.bodyStreamLength()
 	if contentLength >= 0 {
+		if resp.Header.ContentLength() < 0 {
+			resp.Header.SetContentLength(contentLength)
+		}
 		if err = resp.Header.Write(w); err == nil {
 			if resp.ImmediateHeaderFlush {
 				err = w.Flush()
@@ -3437,7 +3431,16 @@ func (resp *Response) writeBodyStream(w *bufio.Writer, sendBody bool) (err error
 			}
 		}
 	} else {
-		resp.Header.SetContentLength(-1)
+		chunked := !resp.Header.noHTTP11
+		if chunked {
+			resp.Header.SetContentLength(-1)
+		} else {
+			// HTTP/1.0 has no chunked coding: the end of the connection ends the body.
+			resp.Header.h = delAllArgs(resp.Header.h, HeaderTransferEncoding)
+			if sendBody {
+				resp.Header.SetConnectionClose()
+			}
+		}
 		// Decided with the header section: the stream may set a Date later.
 		dateTrailer := resp.Header.allowsDateTrailer()
 		if err = resp.Header.Write(w); err == nil {
@@ -3446,7 +3449,9 @@ func (resp *Response) writeBodyStream(w *bufio.Writer, sendBody bool) (err error
 			}
 			// Trailers frame the body, so a response without one has none.
 			if err == nil && sendBody {
-				if err = writeBodyChunked(w, resp.bodyStream); err == nil {
+				if !chunked {
+					err = writeBodyUntilClose(w, resp.bodyStream)
+				} else if err = writeBodyChunked(w, resp.bodyStream); err == nil {
 					err = resp.Header.writeTrailer(w, dateTrailer)
 				}
 			}
@@ -3457,6 +3462,25 @@ func (resp *Response) writeBodyStream(w *bufio.Writer, sendBody bool) (err error
 		err = errc
 	}
 	return err
+}
+
+// endsWithConnection reports whether only the end of the connection can end the
+// body stream: one of unknown length in HTTP/1.0, which has no chunked coding
+// (RFC 9112 section 6.1).
+func (resp *Response) endsWithConnection() bool {
+	return resp.Header.noHTTP11 && !resp.mustSkipBody() && resp.bodyStreamLength() < 0
+}
+
+// bodyStreamLength returns the length of the body stream, negative if it is unknown.
+func (resp *Response) bodyStreamLength() int {
+	if n := resp.Header.ContentLength(); n >= 0 {
+		return n
+	}
+	n := limitedReaderSize(resp.bodyStream)
+	if int64(int(n)) != n {
+		return -1
+	}
+	return int(n)
 }
 
 func (req *Request) closeBodyStream() error {
@@ -3636,6 +3660,15 @@ func (cw *chunkedBodyWriter) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	return len(p), nil
+}
+
+// writeBodyUntilClose writes the body as it is and flushes each read, as
+// writeBodyChunked does.
+func writeBodyUntilClose(w *bufio.Writer, r io.Reader) error {
+	vbuf := copyBufPool.Get()
+	_, err := copyBuffer(&flushWriter{wf: w, bw: w}, r, vbuf.([]byte)) //nolint:forcetypeassert
+	copyBufPool.Put(vbuf)
+	return err
 }
 
 // writeBodyChunked flushes each chunk; the last one stays buffered for the

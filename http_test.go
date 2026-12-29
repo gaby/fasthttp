@@ -744,8 +744,8 @@ func TestRequestBufferedBodyWithTrailerHTTP10(t *testing.T) {
 func TestResponseBufferedBodyWithTrailerHTTP10(t *testing.T) {
 	t.Parallel()
 
-	// Only parsing marks a ResponseHeader as HTTP/1.0, so start from a
-	// parsed HTTP/1.0 response, like a proxy forwarding an upstream response.
+	// Start from a parsed HTTP/1.0 response, like a proxy forwarding an
+	// upstream response.
 	var resp1 Response
 	br := bufio.NewReader(strings.NewReader("HTTP/1.0 200 OK\r\nContent-Length: 4\r\n\r\ndata"))
 	if err := resp1.Read(br); err != nil {

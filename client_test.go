@@ -561,8 +561,8 @@ func TestClientByteReturningHelpersHonorMaxResponseBodySizeWithStreamingEnabled(
 }
 
 func TestClientByteReturningHelperPreservesBodyWithPoolLimit(t *testing.T) {
-	oldRequestLimit := atomic.LoadInt64(&requestBodyPoolSizeLimit)
-	oldResponseLimit := atomic.LoadInt64(&responseBodyPoolSizeLimit)
+	oldRequestLimit := atomic.LoadInt64(&requestBodyPool.limit)
+	oldResponseLimit := atomic.LoadInt64(&responseBodyPool.limit)
 	SetBodySizePoolLimit(int(oldRequestLimit), 1)
 	t.Cleanup(func() {
 		SetBodySizePoolLimit(int(oldRequestLimit), int(oldResponseLimit))
@@ -3070,6 +3070,135 @@ func TestPipelineClientUnexposedRequestBody(t *testing.T) {
 	rw.r.WriteString("POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 4\r\n\r\nbody")
 	if err := s.ServeConn(rw); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A slice that Body returned is the handler's until it returns, so the client
+// must not take the buffer, also once the handler has replaced the body. With
+// the next request the buffer is the client's to take again.
+func TestPipelineClientExposedRequestBodyReplaced(t *testing.T) {
+	t.Parallel()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(w, r.Body)
+	}))
+	defer backend.Close()
+	client := PipelineClient{Addr: backend.Listener.Addr().String()}
+
+	for name, replace := range map[string]func(req *Request){
+		"SetBody":       func(req *Request) { req.SetBodyString("replaced") },
+		"ResetBody":     func(req *Request) { req.ResetBody(); req.SetBodyString("replaced") },
+		"SetBodyStream": func(req *Request) { req.SetBodyStream(strings.NewReader("replaced"), 8) },
+		"Reset": func(req *Request) {
+			req.Reset()
+			req.Header.SetMethod(MethodPost)
+			req.SetRequestURI(backend.URL)
+			req.SetBodyString("replaced")
+		},
+	} {
+		for _, reduce := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, ReduceMemoryUsage=%v", name, reduce), func(t *testing.T) {
+				forward := func(ctx *RequestCtx, want string) {
+					var resp Response
+					if err := client.DoTimeout(&ctx.Request, &resp, testTimeout(5*time.Second)); err != nil {
+						t.Error(err)
+					}
+					if got := string(resp.Body()); got != want {
+						t.Errorf("forwarded body = %q, want %q", got, want)
+					}
+				}
+				requests := 0
+				s := Server{ReduceMemoryUsage: reduce, Handler: func(ctx *RequestCtx) {
+					requests++
+					if requests == 2 {
+						forward(ctx, "body")
+						if ctx.Request.body != nil {
+							t.Error("expected the client to take the unexposed request body")
+						}
+						return
+					}
+					ctx.PostBody()
+					buf := ctx.Request.body
+					replace(&ctx.Request)
+					forward(ctx, "replaced")
+					if ctx.Request.body != buf {
+						t.Error("the client has taken the buffer of a body that the handler may still read")
+					}
+				}}
+				rw := &readWriter{}
+				rw.r.WriteString(strings.Repeat("POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 4\r\n\r\nbody", 2))
+				if err := s.ServeConn(rw); err != nil {
+					t.Fatal(err)
+				}
+				if requests != 2 {
+					t.Fatalf("got %d requests, want 2", requests)
+				}
+			})
+		}
+	}
+}
+
+// Body has returned a slice of the first body, but the reset gives its buffer
+// away. So the client can take the next one.
+func TestPipelineClientTakesRequestBodyAfterReset(t *testing.T) {
+	t.Parallel()
+
+	ln := fasthttputil.NewInmemoryListener()
+	defer ln.Close()
+	go (&Server{Handler: func(ctx *RequestCtx) { ctx.SetBody(ctx.PostBody()) }}).Serve(ln) //nolint:errcheck
+	client := PipelineClient{Dial: func(string) (net.Conn, error) { return ln.Dial() }}
+
+	var req Request
+	req.SetRequestURI("http://test/")
+	req.Header.SetMethod(MethodPost)
+	req.SetBodyString("first")
+	req.Body()
+	req.ResetBody()
+	req.SetBodyString("second")
+	var resp Response
+	if err := client.DoTimeout(&req, &resp, testTimeout(5*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(resp.Body()); got != "second" {
+		t.Errorf("got body %q, want %q", got, "second")
+	}
+	if req.body != nil {
+		t.Error("expected the client to take the request body")
+	}
+}
+
+// The handler of a streamed request can send another body on more than once, for
+// example to try again.
+func TestPipelineClientKeepsReplacedBodyOfStreamedRequest(t *testing.T) {
+	t.Parallel()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(w, r.Body)
+	}))
+	defer backend.Close()
+	client := PipelineClient{Addr: backend.Listener.Addr().String()}
+
+	handled := false
+	s := Server{StreamRequestBody: true, Handler: func(ctx *RequestCtx) {
+		handled = true
+		ctx.Request.SetBodyString("replaced")
+		for range 2 {
+			var resp Response
+			if err := client.DoTimeout(&ctx.Request, &resp, testTimeout(5*time.Second)); err != nil {
+				t.Error(err)
+			}
+			if got := string(resp.Body()); got != "replaced" {
+				t.Errorf("forwarded body = %q, want %q", got, "replaced")
+			}
+		}
+	}}
+	rw := &readWriter{}
+	rw.r.WriteString("POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 4\r\n\r\nbody")
+	if err := s.ServeConn(rw); err != nil {
+		t.Fatal(err)
+	}
+	if !handled {
+		t.Fatal("the handler didn't run")
 	}
 }
 
@@ -8440,6 +8569,55 @@ func TestClientQueuedTLSHandshakeDeadline(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+func TestClientConfigureClientBufferPools(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		c := &Client{
+			ConfigureClient: func(hc *HostClient) error {
+				hc.ReadBufferSize = defaultReadBufferSize
+				hc.WriteBufferSize = defaultWriteBufferSize
+				if hc.IsTLS {
+					hc.ReadBufferSize *= 2
+				} else {
+					hc.WriteBufferSize *= 2
+				}
+				return nil
+			},
+		}
+		t.Cleanup(func() {
+			time.Sleep(time.Second)
+			synctest.Wait() // Let both mCleaners exit.
+		})
+		// Simulate a hit in each shared pool even if the GC drops its contents.
+		c.readerPool.New = func() any { return bufio.NewReaderSize(nil, defaultReadBufferSize) }
+		c.writerPool.New = func() any { return bufio.NewWriterSize(nil, defaultWriteBufferSize) }
+
+		for _, isTLS := range []bool{false, true} {
+			hc, err := c.hostClient([]byte("example.com"), isTLS)
+			if err != nil {
+				t.Fatal(err)
+			}
+			atomic.AddInt32(&hc.pendingClientRequests, -1)
+
+			br, bw := hc.AcquireReader(nil), hc.AcquireWriter(nil)
+			if br.Size() != hc.ReadBufferSize || bw.Size() != hc.WriteBufferSize {
+				t.Errorf("tls=%t: got buffer sizes %d/%d, want %d/%d",
+					isTLS, br.Size(), bw.Size(), hc.ReadBufferSize, hc.WriteBufferSize)
+			}
+			hc.ReleaseReader(br)
+			hc.ReleaseWriter(bw)
+
+			if hc.ReadBufferSize == defaultReadBufferSize && hc.clientReaderPool != &c.readerPool {
+				t.Error("default-sized reader pool was not shared")
+			}
+			if hc.WriteBufferSize == defaultWriteBufferSize && hc.clientWriterPool != &c.writerPool {
+				t.Error("default-sized writer pool was not shared")
+			}
+		}
+	})
 }
 
 func TestClientConfigureClientFailed(t *testing.T) {

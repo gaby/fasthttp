@@ -9,6 +9,7 @@ import (
 	"io"
 	"iter"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -211,6 +212,8 @@ func (h *ResponseHeader) SetStatusMessage(statusMessage []byte) {
 // SetProtocol sets response protocol bytes.
 func (h *ResponseHeader) SetProtocol(protocol []byte) {
 	h.protocol = initHeaderValueBytes(h.protocol, protocol)
+	// Without a protocol the status line has HTTP/1.1.
+	h.noHTTP11 = len(h.protocol) > 0 && !bytes.Equal(h.protocol, strHTTP11)
 }
 
 // SetLastModified sets 'Last-Modified' header to the given value.
@@ -1280,6 +1283,66 @@ func init() { //nolint:gochecknoinits // fasthttpadaptor needs the hook
 		}
 		return index, true
 	}
+	trailer.Receive = func(header any, name string, values []string, announce bool) bool {
+		key := s2b(name)
+		if !isValidTrailerKey(key) || isBadTrailer(key) {
+			return false
+		}
+		return header.(*RequestHeader).receiveTrailer(key, values, announce) //nolint:forcetypeassert
+	}
+}
+
+// receiveTrailer is trailer.Receive for a valid name.
+func (h *RequestHeader) receiveTrailer(key []byte, values []string, announce bool) bool {
+	h.bufK = append(h.bufK[:0], key...)
+	normalizeHeaderKeyValidated(h.bufK, h.disableNormalizing)
+	at := -1
+	for i := range h.trailerH {
+		if bytes.Equal(h.trailerH[i].key, h.bufK) {
+			if !h.trailerH[i].receivedTrailer {
+				return false
+			}
+			at = i
+		}
+	}
+	if h.hasUpfront(h.bufK) {
+		if at >= 0 {
+			h.trailerH = delArgAt(h.trailerH, at)
+		}
+		return false
+	}
+	if announce {
+		h.addTrailerKey(h.bufK)
+	} else if !h.isTrailerKey(h.bufK) {
+		return false
+	}
+	if len(values) == 0 {
+		return true
+	}
+	h.bufV = initHeaderValueString(h.bufV, strings.Join(values, ", "))
+	if at < 0 {
+		at = len(h.trailerH)
+		h.trailerH = appendArgBytes(h.trailerH, h.bufK, h.bufV, argsHasValue)
+	} else {
+		h.trailerH[at].value = append(h.trailerH[at].value[:0], h.bufV...)
+	}
+	h.trailerH[at].receivedTrailer = true
+	return true
+}
+
+// hasUpfront reports whether the header section has a field named key, in
+// whichever case. key is no other header with dedicated storage than
+// User-Agent, as those can't be trailers.
+func (h *RequestHeader) hasUpfront(key []byte) bool {
+	if d := h.dedicatedUserAgent(); d.value != nil && (*d.set || len(*d.value) != 0) && caseInsensitiveCompare(d.key, key) {
+		return true
+	}
+	for i := range h.h {
+		if caseInsensitiveCompare(h.h[i].key, key) {
+			return true
+		}
+	}
+	return false
 }
 
 // addTrailers records the comma-separated names in trailer. With migrate,
@@ -2677,7 +2740,32 @@ func (h *RequestHeader) delBytesCaseInsensitive(key []byte) {
 	h.trailerH = delAllArgsCaseInsensitive(h.trailerH, key)
 }
 
-// setSpecialHeader handles special headers and return true when a header is processed.
+// Set and Add keep the original spelling of a valid length and leave the
+// previous value alone when the new length is invalid. Unlike wire parsing,
+// they can use ParseUint directly without formatting a discarded error.
+func (h *header) setContentLengthBytes(value []byte) {
+	if n, err := ParseUint(value); err == nil {
+		h.contentLength = n
+		h.contentLengthBytes = append(h.contentLengthBytes[:0], value...)
+	}
+}
+
+// A lone close is represented by the flag. A list containing close also
+// needs the original field to retain the other connection options.
+func (h *header) setConnection(key, value []byte) {
+	if hasHeaderValue(value, strClose) {
+		h.connectionClose = true
+		if !hasOtherHeaderValue(value, strClose) {
+			h.h = delAllArgsCaseInsensitive(h.h, strConnection)
+			return
+		}
+	} else {
+		h.ResetConnectionClose()
+	}
+	// Both callers already ruled out a local trailer.
+	h.h = setArgBytesCaseInsensitive(h.h, key, value)
+}
+
 // setSpecialHeader handles special headers and returns true when the header
 // is processed. add selects extend-vs-replace for set-typed headers (Trailer).
 func (h *ResponseHeader) setSpecialHeader(key, value []byte, add bool) bool {
@@ -2694,26 +2782,13 @@ func (h *ResponseHeader) setSpecialHeader(key, value []byte, add bool) bool {
 			h.SetContentTypeBytes(value)
 			return true
 		case caseInsensitiveCompare(strContentLength, key):
-			if contentLength, err := parseContentLength(value); err == nil {
-				h.contentLength = contentLength
-				h.contentLengthBytes = append(h.contentLengthBytes[:0], value...)
-			}
+			h.setContentLengthBytes(value)
 			return true
 		case caseInsensitiveCompare(strContentEncoding, key):
 			h.SetContentEncodingBytes(value)
 			return true
 		case caseInsensitiveCompare(strConnection, key):
-			if hasHeaderValue(value, strClose) {
-				h.connectionClose = true
-				if hasOtherHeaderValue(value, strClose) {
-					h.setNonSpecial(key, value)
-				} else {
-					h.h = delAllArgs(h.h, HeaderConnection)
-				}
-			} else {
-				h.ResetConnectionClose()
-				h.setNonSpecial(key, value)
-			}
+			h.setConnection(key, value)
 			return true
 		}
 	case 's':
@@ -2813,23 +2888,10 @@ func (h *RequestHeader) setSpecialHeader(key, value []byte, add bool) bool {
 			h.SetContentTypeBytes(value)
 			return true
 		case caseInsensitiveCompare(strContentLength, key):
-			if contentLength, err := parseContentLength(value); err == nil {
-				h.contentLength = contentLength
-				h.contentLengthBytes = append(h.contentLengthBytes[:0], value...)
-			}
+			h.setContentLengthBytes(value)
 			return true
 		case caseInsensitiveCompare(strConnection, key):
-			if hasHeaderValue(value, strClose) {
-				h.connectionClose = true
-				if hasOtherHeaderValue(value, strClose) {
-					h.setNonSpecial(key, value)
-				} else {
-					h.h = delAllArgs(h.h, HeaderConnection)
-				}
-			} else {
-				h.ResetConnectionClose()
-				h.setNonSpecial(key, value)
-			}
+			h.setConnection(key, value)
 			return true
 		case caseInsensitiveCompare(strCookie, key):
 			h.collectCookies()
@@ -3705,7 +3767,7 @@ func (h *ResponseHeader) tryRead(r *bufio.Reader, n int, searched *int) error {
 // PeekAllTrailer to access the received values.
 func (h *RequestHeader) ReadTrailer(r *bufio.Reader) error {
 	start := len(h.trailerH)
-	if err := h.header.ReadTrailer(r); err != nil {
+	if err := h.readTrailer(r, true); err != nil {
 		return err
 	}
 	for i := start; i < len(h.trailerH); i++ {
@@ -3718,10 +3780,17 @@ func (h *RequestHeader) ReadTrailer(r *bufio.Reader) error {
 //
 // io.EOF is returned if r is closed before reading the first byte.
 func (h *header) ReadTrailer(r *bufio.Reader) error {
+	return h.readTrailer(r, false)
+}
+
+// readTrailer applies the termination rules of request header blocks to
+// request trailers: accepting another end than a peer in front of the server
+// does would let a client smuggle a request past it.
+func (h *header) readTrailer(r *bufio.Reader, request bool) error {
 	n := 1
 	var searched int
 	for {
-		err := h.tryReadTrailer(r, n, &searched)
+		err := h.tryReadTrailer(r, n, &searched, request)
 		if err == nil {
 			return nil
 		}
@@ -3732,7 +3801,7 @@ func (h *header) ReadTrailer(r *bufio.Reader) error {
 	}
 }
 
-func (h *header) tryReadTrailer(r *bufio.Reader, n int, searched *int) error {
+func (h *header) tryReadTrailer(r *bufio.Reader, n int, searched *int, request bool) error {
 	b, err := r.Peek(n)
 	if len(b) == 0 {
 		// Return ErrTimeout on any timeout.
@@ -3761,13 +3830,20 @@ func (h *header) tryReadTrailer(r *bufio.Reader, n int, searched *int) error {
 	b = mustPeekBuffered(r)
 	// A retry reparses the whole section, so it waits for the terminator
 	// while more may still arrive. An empty section ends at its CRLF.
-	if n > 1 && err == nil && !emptyHeaderBlock(b) && !blockTerminated(b, searched) {
-		return ErrNeedMore
+	if n > 1 && err == nil {
+		if request {
+			if requestHeaderBlockEnd(b, *searched) == 0 {
+				*searched = len(b)
+				return ErrNeedMore
+			}
+		} else if !emptyHeaderBlock(b) && !blockTerminated(b, searched) {
+			return ErrNeedMore
+		}
 	}
 	// The scanner finalizes fields as it goes, so a retry must not keep the
 	// ones an incomplete parse already appended: it reparses from the start.
 	committed, committedKeys := len(h.trailerH), len(h.trailer)
-	headersLen, errParse := h.parseTrailer(b)
+	headersLen, errParse := h.parseTrailer(b, request)
 	if errParse != nil {
 		h.trailerH, h.trailer = h.trailerH[:committed], h.trailer[:committedKeys]
 		if err == io.EOF && errParse == ErrNeedMore {
@@ -4418,9 +4494,10 @@ func (h *RequestHeader) parse(buf []byte) (int, error) {
 	return m + n, nil
 }
 
-func (h *header) parseTrailer(src []byte) (int, error) {
+func (h *header) parseTrailer(src []byte, request bool) (int, error) {
 	var s headerScanner
 	s.b = src
+	s.request = request
 	s.secure = h.secureErrorLogMessage
 	var set trailerSet
 

@@ -4,10 +4,12 @@ package fasthttp
 
 import (
 	"bytes"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -38,6 +40,130 @@ func TestAllocationServeConn(t *testing.T) {
 
 	if n != 0 {
 		t.Fatalf("expected 0 allocations, got %f", n)
+	}
+}
+
+// The buffer of a compressed body that the handler may still read goes back to
+// its pool later. The server must not need new ones for that.
+func TestAllocationCompressBodyThatWasRead(t *testing.T) {
+	body := bytes.Repeat([]byte("text to compress;"), 1000)
+	allocs := func(read bool) float64 {
+		s := &Server{InlineCompression: true, Handler: CompressHandler(func(ctx *RequestCtx) {
+			ctx.SetContentType("text/plain")
+			ctx.SetBody(body)
+			if read && len(ctx.Response.Body()) != len(body) {
+				t.Error("unexpected body")
+			}
+		})}
+		rw := &readWriter{}
+		rw.r.Grow(1024)
+		rw.w.Grow(1024)
+		return testing.AllocsPerRun(200, func() {
+			rw.r.WriteString("GET / HTTP/1.1\r\nHost: google.com\r\nAccept-Encoding: gzip\r\n\r\n")
+			if err := s.ServeConn(rw); err != nil {
+				t.Fatal(err)
+			}
+			rw.w.Reset()
+		})
+	}
+	if unread, read := allocs(false), allocs(true); read > unread {
+		t.Fatalf("%v allocations if the handler has read the body, and %v if it hasn't", read, unread)
+	}
+}
+
+// The request needs other memory for a body that replaces one whose stream has
+// yet to be read. The server must not allocate that each time.
+func TestAllocationServeConnReplaceStreamedBody(t *testing.T) {
+	body := strings.Repeat("a", 8*1024)
+	calls := 0
+	s := &Server{
+		StreamRequestBody: true,
+		Handler: func(ctx *RequestCtx) {
+			calls++
+			ctx.Request.SetBodyString(body)
+		},
+	}
+
+	request := "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 8192\r\n\r\n" + body
+	rw := &readWriter{}
+	rw.r.Grow(len(request))
+	rw.w.Grow(1024)
+
+	n := testing.AllocsPerRun(100, func() {
+		rw.r.WriteString(request)
+		if err := s.ServeConn(rw); err != nil {
+			t.Fatal(err)
+		}
+		rw.w.Reset()
+	})
+	if n != 0 {
+		t.Fatalf("expected 0 allocations, got %f", n)
+	}
+	if calls == 0 {
+		t.Fatal("the handler didn't run")
+	}
+}
+
+func TestAllocationServeConnBodyStreamHTTP10(t *testing.T) {
+	data := []byte("Hello, World!")
+	body := bytes.NewReader(nil)
+	// Hide WriteTo, so the stream has to be read.
+	stream := struct{ io.Reader }{body}
+	s := &Server{
+		Handler: func(ctx *RequestCtx) {
+			body.Reset(data)
+			ctx.SetBodyStream(&stream, -1)
+		},
+	}
+
+	rw := &readWriter{}
+	rw.r.Grow(1024)
+	rw.w.Grow(1024)
+
+	n := testing.AllocsPerRun(100, func() {
+		rw.r.WriteString("GET / HTTP/1.0\r\n\r\n")
+		if err := s.ServeConn(rw); err != nil {
+			t.Fatal(err)
+		}
+		rw.w.Reset()
+	})
+
+	if n != 0 {
+		t.Fatalf("expected 0 allocations, got %f", n)
+	}
+}
+
+func TestAllocationServeConnReduceMemoryUsage(t *testing.T) {
+	// Deliver just one byte at a time so each new request starts with
+	// an empty reader, even though the connection stays open.
+	c := &oneByteReadWriter{}
+	c.r.Grow(1024)
+	c.w.Grow(1024)
+	var calls int
+	s := &Server{
+		ReduceMemoryUsage: true,
+		Handler: func(ctx *RequestCtx) {
+			calls++
+			ctx.SetBodyString("ok")
+		},
+	}
+
+	const requests = 4
+	n := testing.AllocsPerRun(100, func() {
+		calls = 0
+		for range requests {
+			c.r.WriteString("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+		}
+		if err := s.ServeConn(c); err != nil {
+			t.Fatal(err)
+		}
+		if calls != requests {
+			t.Fatalf("handled %d requests, want %d", calls, requests)
+		}
+		c.w.Reset()
+	})
+	if n > 1 {
+		t.Fatalf("expected at most one first-byte allocation per connection, got %v", n)
 	}
 }
 
@@ -227,6 +353,18 @@ func TestAllocationResponseHeaderDateReturnsFromTrailer(t *testing.T) {
 	}
 }
 
+func TestAllocationSetInvalidContentLength(t *testing.T) {
+	var req RequestHeader
+	var resp ResponseHeader
+	allocs := testing.AllocsPerRun(100, func() {
+		req.Set(HeaderContentLength, "42x")
+		resp.Add(HeaderContentLength, "invalid")
+	})
+	if allocs != 0 {
+		t.Fatalf("ignoring invalid lengths took %v allocations", allocs)
+	}
+}
+
 func TestAllocationHeaderTrailer(t *testing.T) {
 	var resp ResponseHeader
 	if err := resp.SetTrailer("Grpc-Status, Grpc-Message"); err != nil {
@@ -270,6 +408,58 @@ func TestAllocationAppendDecompress(t *testing.T) {
 				if n != 0 {
 					t.Errorf("limit=%d: expected 0 allocations, got %v", limit, n)
 				}
+			}
+		})
+	}
+}
+
+func TestAllocationAppendUnquotedArgFitsDecoded(t *testing.T) {
+	cases := []struct {
+		name   string
+		prefix string
+		src    []byte
+		want   []byte
+		cap    int
+	}{
+		{
+			name: "spare32_src33_decoded11",
+			src:  bytes.Repeat([]byte("%41"), 11), // 33 B encoded -> 11 B decoded
+			want: bytes.Repeat([]byte("A"), 11),
+			cap:  32,
+		},
+		{
+			name: "exact_decoded_cap",
+			src:  bytes.Repeat([]byte("%41"), 11), // 33 B encoded -> 11 B decoded
+			want: bytes.Repeat([]byte("A"), 11),
+			cap:  11,
+		},
+		{
+			name:   "prefix_and_mixed_swar_tail",
+			prefix: "p:",
+			src:    []byte("hello+world%20%3A%2F%2Fexample+com%21+abcdefghijkl"), // 50 B encoded -> 40 B decoded
+			want:   []byte("p:hello world ://example com! abcdefghijkl"),         // 42 B including "p:" prefix
+			cap:    44,                                                           // < len(prefix)+len(src) == 52, >= len(want) == 42
+		},
+		{
+			name: "trailing_incomplete_percent",
+			src:  []byte("%41%42%43%44%45%46%47%48%49%4A%4B%4"), // 35 B encoded -> 13 B decoded
+			want: []byte("ABCDEFGHIJK%4"),
+			cap:  13,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := make([]byte, len(tc.prefix), tc.cap)
+			copy(buf, tc.prefix)
+			n := testing.AllocsPerRun(100, func() {
+				got := AppendUnquotedArg(buf[:len(tc.prefix)], tc.src)
+				if !bytes.Equal(got, tc.want) {
+					t.Fatalf("AppendUnquotedArg(%q) = %q, want %q", tc.src, got, tc.want)
+				}
+			})
+			if n != 0 {
+				t.Fatalf("expected 0 allocations, got %v", n)
 			}
 		})
 	}
